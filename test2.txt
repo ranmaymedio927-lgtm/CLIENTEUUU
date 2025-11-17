@@ -1,0 +1,3 @@
+Archivo test2.txt con contenido diferente
+Segunda línea
+Tercera línea del archivo 2

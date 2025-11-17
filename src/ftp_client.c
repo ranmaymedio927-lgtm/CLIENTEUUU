@@ -25,8 +25,28 @@ int ftp_connect(const char *host, const char *port) {
 int ftp_read_response(int sockfd, char *buffer, int bufsize) {
     int n = read(sockfd, buffer, bufsize - 1);
     if (n <= 0) return -1;
+    
     buffer[n] = '\0';
+    
+    // Extraer código de respuesta (primeros 3 dígitos)
+    if (n < 3) return -1;
+    
     int code = (buffer[0] - '0') * 100 + (buffer[1] - '0') * 10 + (buffer[2] - '0');
+    
+    // Si la respuesta es multi-línea (código-texto), leer hasta código final
+    if (n > 3 && buffer[3] == '-') {
+        char expected[5];
+        snprintf(expected, sizeof(expected), "%d ", code);
+        
+        // Leer hasta encontrar la línea final con "código "
+        while (strstr(buffer, expected) == NULL && n < bufsize - 100) {
+            int more = read(sockfd, buffer + n, bufsize - n - 1);
+            if (more <= 0) break;
+            n += more;
+            buffer[n] = '\0';
+        }
+    }
+    
     return code;
 }
 
@@ -161,57 +181,119 @@ void ftp_retr(int sockfd, const char *filename) {
     
     exit(0);
 }
-
-// Transferencia STOR (modo PORT)
 void ftp_stor(int sockfd, const char *filename) {
     char cmd[MAX_COMMAND], response[MAX_RESPONSE];
-    struct sockaddr_in addr;
-    socklen_t len = sizeof(addr);
-    getsockname(sockfd, (struct sockaddr *)&addr, &len);
-    unsigned char *ip = (unsigned char *)&addr.sin_addr.s_addr;
+    
+    // Crear socket para recibir conexión (modo PORT)
     int data_server_sock = socket(AF_INET, SOCK_STREAM, 0);
+    if (data_server_sock < 0) {
+        perror("socket");
+        exit(1);
+    }
+    
+    // Configurar dirección local
     struct sockaddr_in local_addr;
     memset(&local_addr, 0, sizeof(local_addr));
     local_addr.sin_family = AF_INET;
     local_addr.sin_addr.s_addr = INADDR_ANY;
-    local_addr.sin_port = 0;
+    local_addr.sin_port = 0;  // Puerto automático
+    
+    // Bind
     if (bind(data_server_sock, (struct sockaddr *)&local_addr, sizeof(local_addr)) < 0) {
         perror("bind");
+        close(data_server_sock);
         exit(1);
     }
+    
+    // Listen
     if (listen(data_server_sock, 1) < 0) {
         perror("listen");
+        close(data_server_sock);
         exit(1);
     }
-    int data_server_port = ntohs(local_addr.sin_port);
-    int p1 = data_server_port / 256;
-    int p2 = data_server_port % 256;
+    
+    // Obtener IP y puerto DESPUÉS de bind()
+    socklen_t len = sizeof(local_addr);
+    if (getsockname(data_server_sock, (struct sockaddr *)&local_addr, &len) < 0) {
+        perror("getsockname");
+        close(data_server_sock);
+        exit(1);
+    }
+    
+    // Obtener IP de la conexión de control
+    struct sockaddr_in ctrl_addr;
+    len = sizeof(ctrl_addr);
+    if (getsockname(sockfd, (struct sockaddr *)&ctrl_addr, &len) < 0) {
+        perror("getsockname control");
+        close(data_server_sock);
+        exit(1);
+    }
+    
+    unsigned char *ip = (unsigned char *)&ctrl_addr.sin_addr.s_addr;
+    int data_port = ntohs(local_addr.sin_port);
+    int p1 = data_port / 256;
+    int p2 = data_port % 256;
+    
+    // Enviar comando PORT
     snprintf(cmd, MAX_COMMAND, "PORT %d,%d,%d,%d,%d,%d", ip[0], ip[1], ip[2], ip[3], p1, p2);
     ftp_send_command(sockfd, cmd);
-    ftp_read_response(sockfd, response, MAX_RESPONSE);
+    
+    int code = ftp_read_response(sockfd, response, MAX_RESPONSE);
+    if (code != 200) {
+        fprintf(stderr, "PORT falló con código %d\n", code);
+        close(data_server_sock);
+        exit(1);
+    }
+    
+    // Enviar comando STOR
     snprintf(cmd, MAX_COMMAND, "STOR %s", filename);
     ftp_send_command(sockfd, cmd);
-    ftp_read_response(sockfd, response, MAX_RESPONSE);
+    
+    code = ftp_read_response(sockfd, response, MAX_RESPONSE);
+    printf("STOR response: %s", response);
+    
+    if (code != 150 && code != 125) {
+        fprintf(stderr, "STOR falló con código %d\n", code);
+        close(data_server_sock);
+        exit(1);
+    }
+    
+    // Aceptar conexión del servidor
     struct sockaddr_in client_addr;
+    len = sizeof(client_addr);
     int data_sock = accept(data_server_sock, (struct sockaddr *)&client_addr, &len);
     close(data_server_sock);
+    
     if (data_sock < 0) {
         perror("accept");
         exit(1);
     }
+    
+    // Abrir archivo local
     FILE *fp = fopen(filename, "rb");
     if (!fp) {
         perror("fopen");
+        close(data_sock);
         exit(1);
     }
-    char buffer[MAX_RESPONSE];
-    size_t bytes;
-    while ((bytes = fread(buffer, 1, MAX_RESPONSE, fp)) > 0) {
+    
+    // Enviar datos
+    char buffer[8192];
+    size_t bytes, total = 0;
+    
+    while ((bytes = fread(buffer, 1, sizeof(buffer), fp)) > 0) {
         write(data_sock, buffer, bytes);
+        total += bytes;
     }
+    
+    printf("✓ Enviados %zu bytes\n", total);
+    
     fclose(fp);
     close(data_sock);
-    ftp_read_response(sockfd, response, MAX_RESPONSE);
-    printf("Subida completada: %s\n", filename);
+    
+    // Leer respuesta final
+    code = ftp_read_response(sockfd, response, MAX_RESPONSE);
+    printf("✓ Transfer complete: %s", response);
+    
     exit(0);
 }
