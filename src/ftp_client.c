@@ -55,52 +55,110 @@ int ftp_login(int sockfd, const char *user, const char *pass) {
 }
 
 // Modo PASV
-int ftp_pasv_connect(int sockfd, char *ip, int *port) {
+int ftp_pasv_connect(int control_sock) {
     char response[MAX_RESPONSE];
-    ftp_send_command(sockfd, "PASV");
-    int code = ftp_read_response(sockfd, response, MAX_RESPONSE);
-    if (code != 227) return -1;
-    // Parsear respuesta (ej: 227 Entering Passive Mode (x,x,x,x,p1,p2))
-    int h1, h2, h3, h4, p1, p2;
-    if (sscanf(response, "%*d Entering Passive Mode (%d,%d,%d,%d,%d,%d)", &h1, &h2, &h3, &h4, &p1, &p2) != 6)
+    
+    // Enviar comando PASV
+    ftp_send_command(control_sock, "PASV");
+    
+    // Leer respuesta 227
+    int code = ftp_read_response(control_sock, response, MAX_RESPONSE);
+    printf("PASV response: %s", response);
+    
+    if (code != 227) {
+        fprintf(stderr, "Error: PASV failed with code %d\n", code);
         return -1;
-    snprintf(ip, 16, "%d.%d.%d.%d", h1, h2, h3, h4);
-    *port = (p1 * 256) + p2;
-    return connectTCP(ip, "0");
+    }
+    
+    // Parsear respuesta: 227 Entering Passive Mode (h1,h2,h3,h4,p1,p2)
+    int h1, h2, h3, h4, p1, p2;
+    char *start = strchr(response, '(');
+    
+    if (!start) {
+        fprintf(stderr, "Error: No se encontró '(' en respuesta PASV\n");
+        return -1;
+    }
+    
+    if (sscanf(start, "(%d,%d,%d,%d,%d,%d)", &h1, &h2, &h3, &h4, &p1, &p2) != 6) {
+        fprintf(stderr, "Error: No se pudieron parsear los 6 números de PASV\n");
+        return -1;
+    }
+    
+    // Construir dirección IP
+    char ip[16];
+    snprintf(ip, sizeof(ip), "%d.%d.%d.%d", h1, h2, h3, h4);
+    
+    // Calcular puerto: (p1 * 256) + p2
+    int port = (p1 * 256) + p2;
+    
+    printf("Conectando a puerto de datos: %s:%d\n", ip, port);
+    
+    // Conectar al servidor en el puerto de datos
+    char port_str[10];
+    snprintf(port_str, sizeof(port_str), "%d", port);
+    
+    int data_sock = connectTCP(ip, port_str);
+    
+    if (data_sock < 0) {
+        fprintf(stderr, "Error: No se pudo conectar a %s:%d\n", ip, port);
+        return -1;
+    }
+    
+    return data_sock;
 }
 
 // Transferencia RETR (modo PASV)
 void ftp_retr(int sockfd, const char *filename) {
     char cmd[MAX_COMMAND], response[MAX_RESPONSE];
-    snprintf(cmd, MAX_COMMAND, "PASV");
-    ftp_send_command(sockfd, cmd);
-    char ip[16];
-    int port, data_sock = ftp_pasv_connect(sockfd, ip, &port);
+    
+    // Establecer conexión de datos PASV
+    int data_sock = ftp_pasv_connect(sockfd);
     if (data_sock < 0) {
-        printf("PASV failed\n");
+        fprintf(stderr, "Error: No se pudo establecer conexión de datos PASV\n");
         exit(1);
     }
+    
+    // Enviar comando RETR
     snprintf(cmd, MAX_COMMAND, "RETR %s", filename);
     ftp_send_command(sockfd, cmd);
+    
+    // Leer respuesta 150
     int code = ftp_read_response(sockfd, response, MAX_RESPONSE);
+    printf("RETR response: %s", response);
+    
     if (code != 150) {
-        printf("RETR failed\n");
+        fprintf(stderr, "Error: RETR falló con código %d\n", code);
+        close(data_sock);
         exit(1);
     }
+    
+    // Abrir archivo local para escritura
     FILE *fp = fopen(filename, "wb");
     if (!fp) {
-        printf("Error al abrir archivo local\n");
+        perror("Error al abrir archivo local");
+        close(data_sock);
         exit(1);
     }
-    char buffer[MAX_RESPONSE];
+    
+    // Recibir datos y escribir al archivo
+    char buffer[8192];
     ssize_t bytes;
-    while ((bytes = read(data_sock, buffer, MAX_RESPONSE)) > 0) {
+    size_t total = 0;
+    
+    while ((bytes = read(data_sock, buffer, sizeof(buffer))) > 0) {
         fwrite(buffer, 1, bytes, fp);
+        total += bytes;
     }
+    
+    printf("Recibidos %zu bytes\n", total);
+    
     fclose(fp);
     close(data_sock);
-    ftp_read_response(sockfd, response, MAX_RESPONSE);
-    printf("Descarga completada: %s\n", filename);
+    
+    // Leer respuesta 226 (Transfer complete)
+    code = ftp_read_response(sockfd, response, MAX_RESPONSE);
+    printf("Transfer complete: %s", response);
+    
     exit(0);
 }
 

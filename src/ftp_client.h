@@ -15,5 +15,5 @@ extern int ftp_read_response(int sockfd, char *buffer, int bufsize);
 extern void ftp_send_command(int sockfd, const char *cmd);
 extern void ftp_retr(int sockfd, const char *filename);
 extern void ftp_stor(int sockfd, const char *filename);
-extern int ftp_pasv_connect(int sockfd, char *ip, int *port);
+extern int ftp_pasv_connect(int sockfd);
 #endif
